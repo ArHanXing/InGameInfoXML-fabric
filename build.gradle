@@ -3,7 +3,9 @@ plugins {
     id 'maven-publish'
 }
 
-group = "df11zomgraves.ingameinfo"
+// JitPack passes -Pgroup (com.github.<user>) and -Pversion (<ref>) to the build.
+// Keep the historical group for plain local builds, but let the CI coordinates win.
+group = findProperty("group") ?: "df11zomgraves.ingameinfo"
 // version comes from gradle.properties (2.9.2.101, matching the NeoForge build)
 
 repositories {
@@ -50,6 +52,85 @@ java {
     toolchain {
         languageVersion = JavaLanguageVersion.of(21)
     }
+}
+
+// A copy of the remapped jar for consumers still on Loom 1.8.x (the Minecraft
+// 1.21.1 line). Loom refuses jars stamped by a newer Loom, and the loader
+// constraint is relaxed so a 0.19.x dev runtime can load it. Only the manifest
+// stamp and the "fabricloader" dependency change; everything else, including the
+// intermediary namespace, stays identical to the published jar so Loom can remap
+// it into a named dev runtime. This exists for runClient-style development; do
+// not ship it to players.
+def loom18CompatJarFile = layout.buildDirectory.file("compat/ingameinfoxml-${project.version}-loom18-compat.jar")
+
+def loom18CompatJar = tasks.register("loom18CompatJar") {
+    dependsOn tasks.named("remapJar")
+
+    def sourceJar = tasks.named("remapJar").flatMap { it.archiveFile }
+
+    inputs.file(sourceJar)
+    outputs.file(loom18CompatJarFile)
+
+    doLast {
+        def output = loom18CompatJarFile.get().asFile
+        output.parentFile.mkdirs()
+
+        new java.util.zip.ZipFile(sourceJar.get().asFile).withCloseable { zip ->
+            new java.util.zip.ZipOutputStream(new FileOutputStream(output)).withCloseable { out ->
+                zip.entries().each { entry ->
+                    byte[] bytes = zip.getInputStream(entry).bytes
+
+                    if (entry.name == "META-INF/MANIFEST.MF") {
+                        bytes = new String(bytes, "UTF-8")
+                            .replaceAll(/(?m)^Fabric-Loom-Version:.*$/, "Fabric-Loom-Version: 1.8.13")
+                            .getBytes("UTF-8")
+                    } else if (entry.name == "fabric.mod.json") {
+                        bytes = new String(bytes, "UTF-8")
+                            .replaceAll(/"fabricloader":\s*">=[^"]+"/, '"fabricloader": ">=0.19.0"')
+                            .getBytes("UTF-8")
+                    }
+
+                    def copy = new java.util.zip.ZipEntry(entry.name)
+                    copy.time = entry.time
+                    out.putNextEntry(copy)
+                    out.write(bytes)
+                    out.closeEntry()
+                }
+            }
+        }
+    }
+}
+
+publishing {
+    publications {
+        maven(MavenPublication) {
+            // JitPack serves this as com.github.ArHanXing:InGameInfoXML-fabric:<ref>.
+            // Match the repository name so the coordinate does not depend on
+            // JitPack's renaming rules.
+            artifactId = "InGameInfoXML-fabric"
+            from components.java
+
+            artifact(loom18CompatJarFile) {
+                classifier = "loom18-compat"
+                builtBy loom18CompatJar
+            }
+
+            pom.withXml {
+                // Fabric loader / API / Cloth Config are provided by the consuming
+                // game environment; leaking them into the POM would pull a second
+                // Fabric API into every consumer's compile classpath.
+                def dependencies = asNode().get("dependencies")
+                dependencies.each { asNode().remove(it as groovy.util.Node) }
+            }
+        }
+    }
+}
+
+// Consumers must see the stripped POM only: Gradle module metadata would
+// reintroduce the Fabric loader/API and Cloth Config dependencies that the POM
+// intentionally drops, pulling a second Fabric API into their build.
+tasks.withType(org.gradle.api.publish.tasks.GenerateModuleMetadata).configureEach {
+    enabled = false
 }
 
 tasks.withType(JavaCompile).configureEach {
